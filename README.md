@@ -294,3 +294,23 @@ Under Arguments in Test, add the following environment variables:
 + `image_path`: The path to an image file of type jpg/jpeg, png, or gif in the WebDAV storage
 
 Note that running the tests will create files on your WebDAV server, though they should also be deleted, assuming all the tests pass.
+
+## Pre-built binary (xcframework)
+
+Pushing a `v*` tag or manually dispatching the `release-xcframework` workflow
+publishes `WebDAV.xcframework.zip` on the release of that tag (dynamic, with
+SWXMLHash and dSYMs included, three slices: ios-arm64 /
+ios-arm64_x86_64-simulator / macos-arm64_x86_64). The release notes contain a
+ready-to-paste `binaryTarget(url:checksum:)` snippet.
+
+The binary is built with Xcode 27, so consuming it requires a toolchain that
+reads `::`-qualified module interfaces (Xcode 27 / Swift 6.4 or newer). The zip
+is not byte-for-byte reproducible across runs, so always pin the checksum that
+the release notes record for the published asset.
+
+To build the same artifact locally:
+
+```sh
+scripts/build-xcframework.sh
+# Output: artifacts/WebDAV.xcframework.zip + artifacts/checksums.txt
+```

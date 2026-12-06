@@ -1,0 +1,174 @@
+name: release-xcframework
+
+# Build and publish the xcframework binary only on tag pushes or manual
+# dispatch. Ordinary pushes do not trigger it: macOS runner minutes are billed
+# at 10x, so there is no point burning them on every commit.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish to (created if it does not exist)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build WebDAV.xcframework
+    # Xcode 27 is required: Swift 6.2 (Xcode 26.3) emits module-qualified names
+    # in .swiftinterface as `WebDAV.AccountPath`, which collides with the
+    # `public class WebDAV` of the module and makes the interface unusable.
+    runs-on: xcode-27
+    timeout-minutes: 40
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select Xcode
+        run: |
+          ls /Applications | grep -E '^Xcode' || true
+          XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)"
+          [ -n "$XCODE" ] || XCODE="$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      - name: Show swift version
+        run: swift --version
+
+      # Hard gate: Swift 6.2 (Xcode 26.x) emits module-qualified names as
+      # `WebDAV.AccountPath`, but `WebDAV` is both the module name and a class name,
+      # so consumers fail with "'AccountPath' is not a member type of class 'WebDAV.WebDAV'".
+      # Swift 6.4 (Xcode 27.x) emits `WebDAV::AccountPath`, which is unambiguous.
+      # Never publish with an older toolchain: failing here is better than shipping
+      # an artifact that cannot be imported.
+      - name: Require Swift 6.4 or newer
+        run: |
+          set -euo pipefail
+          VERSION="$(swift --version | head -1 | sed -E 's/.*version ([0-9]+\.[0-9]+).*/\1/')"
+          MAJOR="${VERSION%%.*}"; MINOR="${VERSION##*.}"
+          if (( MAJOR < 6 || (MAJOR == 6 && MINOR < 4) )); then
+            echo "::error::Swift $VERSION is too old: module interfaces need Swift 6.4+ (Xcode 27.x). Rebuild on a runner with Xcode 27."
+            exit 1
+          fi
+          echo "Swift $VERSION OK"
+
+      - name: Build xcframework
+        run: |
+          set -euo pipefail
+          scripts/build-xcframework.sh "$RUNNER_TEMP/out"
+          echo "---- artifacts ----"
+          ls -la "$RUNNER_TEMP/out"
+          cat "$RUNNER_TEMP/out/checksums.txt"
+
+      - name: Resolve tag
+        id: tag
+        # Event fields are passed through environment variables instead of being
+        # interpolated into the shell script, to avoid script injection.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]] || {
+            echo "unexpected tag: $TAG" >&2; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/out/WebDAV.xcframework.zip"
+          CHECKSUM="$(awk '{print $1}' "$RUNNER_TEMP/out/checksums.txt")"
+          SHA="$(git rev-parse HEAD)"
+
+          NOTES="$(mktemp)"
+          {
+            echo "## WebDAV.xcframework ($TAG)"
+            echo
+            echo "Built from \`$SHA\`, three slices: \`ios-arm64\` / \`ios-arm64_x86_64-simulator\` / \`macos-arm64_x86_64\`."
+            echo "Dynamic framework (SWXMLHash statically linked in), \`BUILD_LIBRARY_FOR_DISTRIBUTION=YES\`, dSYMs included."
+            echo "Requires a toolchain that reads \`::\`-qualified module interfaces (Xcode 27 / Swift 6.4 or newer)."
+            echo
+            echo '```swift'
+            echo '.binaryTarget('
+            echo '    name: "WebDAV",'
+            echo "    url: \"https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/WebDAV.xcframework.zip\","
+            echo "    checksum: \"${CHECKSUM}\""
+            echo ')'
+            echo '```'
+            echo
+            echo "sha256: \`${CHECKSUM}\`"
+          } > "$NOTES"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # When the same tag is re-run, the notes have to be refreshed too,
+            # otherwise the checksum in them no longer matches the asset. The
+            # release is also un-drafted: deleting and recreating a tag leaves
+            # its release behind as an untagged draft.
+            echo "release $TAG exists, replacing asset and notes"
+            gh release upload "$TAG" "$ZIP" --clobber
+            gh release edit "$TAG" --notes-file "$NOTES" --draft=false
+          else
+            gh release create "$TAG" "$ZIP" --title "WebDAV.xcframework $TAG" --notes-file "$NOTES" --target "$SHA"
+          fi
+
+      - name: Summary
+        run: |
+          set -euo pipefail
+          CHECKSUM="$(awk '{print $1}' "$RUNNER_TEMP/out/checksums.txt")"
+          {
+            echo "### WebDAV.xcframework"
+            echo
+            echo "- checksum: \`$CHECKSUM\`"
+            echo "- asset: \`WebDAV.xcframework.zip\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify published asset
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/WebDAV.xcframework.zip"
+          EXPECTED="$(awk '{print $1}' "$RUNNER_TEMP/out/checksums.txt")"
+
+          # Download anonymously, exactly like a consumer would.
+          DOWNLOADED="$RUNNER_TEMP/downloaded.zip"
+          curl -fsSL --retry 3 -o "$DOWNLOADED" "$URL"
+          ACTUAL="$(shasum -a 256 "$DOWNLOADED" | awk '{print $1}')"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "checksum mismatch: notes/asset say $EXPECTED, download is $ACTUAL" >&2
+            exit 1
+          fi
+
+          EXTRACTED="$RUNNER_TEMP/verify"
+          rm -rf "$EXTRACTED"; mkdir -p "$EXTRACTED"
+          ( cd "$EXTRACTED" && unzip -q "$DOWNLOADED" )
+          XCF="$EXTRACTED/WebDAV.xcframework"
+
+          for slice in ios-arm64 ios-arm64_x86_64-simulator macos-arm64_x86_64; do
+            [ -d "$XCF/$slice" ] || { echo "missing slice: $slice" >&2; exit 1; }
+            otool -hv "$XCF/$slice/WebDAV.framework/WebDAV" | grep -q DYLIB \
+              || { echo "$slice is not a dynamic library" >&2; exit 1; }
+          done
+
+          if grep -rl 'SWXMLHash' "$XCF" --include='*.swiftinterface' | grep -q .; then
+            echo "swiftinterface still references SWXMLHash" >&2
+            exit 1
+          fi
+
+          echo "published asset verified: $URL"
+          echo "sha256: $ACTUAL"
